@@ -1,0 +1,30 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+
+# Poetry
+poetry.lock.bak
+
+# Node / frontend
+frontend/node_modules/
+frontend/dist/
+
+# App state and artifacts
+.xvisor/
+.exports/
+uploads/
+
+# Model artifacts
+*.onnx
+*.pt
+*.pth
+!tests/fixtures/*.onnx
+!tests/fixtures/*.pt
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db

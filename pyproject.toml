@@ -1,0 +1,48 @@
+[project]
+name = "xvision"
+version = "0.1.0"
+description = "Unified YOLO forge + live inference (BoT-SORT) tool"
+authors = [
+    {name = "XL1TTE",email = "xl1tte.dev@gmail.com"}
+]
+license = "MIT"
+requires-python = ">=3.11,<3.12"
+
+[tool.poetry]
+packages = [{ include = "xvision", from = "src" }]
+
+[[tool.poetry.source]]
+name = "pytorch-cu121"
+url = "https://download.pytorch.org/whl/cu121"
+priority = "explicit"
+
+[tool.poetry.dependencies]
+torch = { version = ">=2.0.0", source = "pytorch-cu121" }
+torchvision = { version = ">=0.15.0", source = "pytorch-cu121" }
+ultralytics = "^8.3.100"
+onnx = ">=1.14.0"
+onnxruntime-directml = ">=1.17.0"
+opencv-python = ">=4.9.0"
+numpy = "<2.3"
+fastapi = ">=0.110.0"
+uvicorn = ">=0.28.0"
+websockets = ">=12.0"
+python-multipart = ">=0.0.9"
+typer = ">=0.9.0"
+pillow = ">=10.0.0"
+scipy = ">=1.12.0"
+trackers = ">=2.7.0"
+pytubefix = { version = ">=6.0.0", optional = true }
+
+[tool.poetry.extras]
+youtube = ["pytubefix"]
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.0.0"
+
+[tool.poetry.scripts]
+xvision = "xvision.cli.main:main"
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
