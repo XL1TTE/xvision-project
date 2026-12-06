@@ -55,7 +55,7 @@ One project, one web dashboard, one CLI. Everything is artifact-driven: the live
 ```bash
 # 1. Clone repository
 git clone https://github.com/XL1TTE/xvision-project.git
-cd xvision
+cd xvision-project
 
 # 2. Install dependencies (Python 3.11, Poetry)
 poetry install
