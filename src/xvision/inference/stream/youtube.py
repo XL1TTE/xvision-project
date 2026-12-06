@@ -10,19 +10,20 @@ import os
 import re
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Optional, Tuple
 
 import cv2
 import numpy as np
+from .frames import resize_to_fit
 
 logger = logging.getLogger(__name__)
 
-# desktop User-Agent so YouTube/FFmpeg does not answer 403
-os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
+_FFMPEG_OPTIONS = (
     "user_agent;Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36|timeout;8000000"
 )
+_FFMPEG_OPTIONS_LOCK = threading.Lock()
 
 try:
     from pytubefix import YouTube
@@ -50,7 +51,7 @@ class SABRStreamingBridge:
         self.buffer = bytearray()
         self.buffer_lock = threading.Lock()
         self.producer_thread: Optional[threading.Thread] = None
-        self.server: Optional[HTTPServer] = None
+        self.server: Optional[ThreadingHTTPServer] = None
         self.server_thread: Optional[threading.Thread] = None
         self.port: Optional[int] = None
 
@@ -97,25 +98,37 @@ class SABRStreamingBridge:
                 while len(bridge.buffer) <= start and time.time() < wait_deadline and bridge._running:
                     time.sleep(0.02)
 
+                if start >= bridge.total_bytes or start > len(bridge.buffer):
+                    self.send_error(416, "Requested byte range is unavailable")
+                    return
+                end = bridge.total_bytes - 1
+                if range_header:
+                    end_match = re.search(r"bytes=\d+-(\d*)", range_header)
+                    if end_match and end_match.group(1):
+                        end = min(int(end_match.group(1)), end)
+                if end < start:
+                    self.send_error(416, "Invalid byte range")
+                    return
+
                 if start > 0:
                     self.send_response(206)
                     self.send_header("Content-Type", "video/mp4")
                     self.send_header("Accept-Ranges", "bytes")
-                    self.send_header("Content-Range", f"bytes {start}-{bridge.total_bytes - 1}/{bridge.total_bytes}")
-                    self.send_header("Content-Length", str(bridge.total_bytes - start))
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{bridge.total_bytes}")
+                    self.send_header("Content-Length", str(end - start + 1))
                     self.end_headers()
                 else:
                     self.send_response(200)
                     self.send_header("Content-Type", "video/mp4")
                     self.send_header("Accept-Ranges", "bytes")
-                    self.send_header("Content-Length", str(bridge.total_bytes))
+                    self.send_header("Content-Length", str(end + 1))
                     self.end_headers()
 
                 pos = start
-                while bridge._running:
+                while bridge._running and pos <= end:
                     with bridge.buffer_lock:
                         available = len(bridge.buffer)
-                        data = bytes(bridge.buffer[pos : pos + 65536]) if pos < available else None
+                        data = bytes(bridge.buffer[pos : min(pos + 65536, end + 1)]) if pos < available else None
 
                     if data:
                         try:
@@ -132,7 +145,7 @@ class SABRStreamingBridge:
             def log_message(self, *args):
                 pass
 
-        self.server = HTTPServer(("127.0.0.1", 0), RangeStreamHandler)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), RangeStreamHandler)
         self.port = self.server.server_port
         self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.server_thread.start()
@@ -147,6 +160,10 @@ class SABRStreamingBridge:
             except Exception:
                 pass
             self.server = None
+        if self.server_thread is not None and self.server_thread.is_alive():
+            self.server_thread.join(timeout=1.0)
+        if self.producer_thread is not None and self.producer_thread.is_alive():
+            self.producer_thread.join(timeout=1.0)
 
 
 class YouTubeStreamReader:
@@ -243,9 +260,9 @@ class YouTubeStreamReader:
             self.extract_stream_url()
 
         self._notify("BUFFERING", "Opening video stream & buffering initial frames...")
-        self._cap = cv2.VideoCapture(self._direct_url, cv2.CAP_FFMPEG)
+        self._cap = self._open_capture(self._direct_url, cv2.CAP_FFMPEG)
         if not self._cap.isOpened():
-            self._cap = cv2.VideoCapture(self._direct_url)
+            self._cap = self._open_capture(self._direct_url)
 
         if not self._cap.isOpened():
             raise RuntimeError("Failed to open video stream via OpenCV VideoCapture")
@@ -265,6 +282,23 @@ class YouTubeStreamReader:
         self._thread.start()
         self._notify("STREAMING", "Video stream active. Running detection and tracking...")
 
+    @staticmethod
+    def _open_capture(url: str, backend: int | None = None) -> cv2.VideoCapture:
+        # OpenCV only reads FFmpeg options from the process environment. Scope
+        # the change to capture construction instead of mutating it on import.
+        with _FFMPEG_OPTIONS_LOCK:
+            previous = os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS")
+            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = _FFMPEG_OPTIONS
+            try:
+                if backend is None:
+                    return cv2.VideoCapture(url)
+                return cv2.VideoCapture(url, backend)
+            finally:
+                if previous is None:
+                    os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
+                else:
+                    os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = previous
+
     def _read_loop(self):
         delay = 1.0 / max(10.0, self._fps)
         while self._running:
@@ -282,7 +316,7 @@ class YouTubeStreamReader:
                 continue
 
             if self.target_width and self.target_height:
-                frame = cv2.resize(frame, (self.target_width, self.target_height))
+                frame = resize_to_fit(frame, self.target_width, self.target_height)
 
             with self._lock:
                 self._latest_frame = frame
@@ -305,8 +339,13 @@ class YouTubeStreamReader:
             return self._latest_frame
 
     def get_latest_frame(self) -> Tuple[int, Optional[np.ndarray]]:
+        """Return a stable frame snapshot; readers replace frames, never mutate them."""
         with self._lock:
             return self._frame_id, self._latest_frame
+
+    @property
+    def fps(self) -> float:
+        return self._fps
 
     def stop(self):
         self._running = False

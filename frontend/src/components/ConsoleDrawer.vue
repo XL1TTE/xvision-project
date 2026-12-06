@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, nextTick } from 'vue'
+import { ref, computed, watch, nextTick, onBeforeUnmount } from 'vue'
 import type { LogEntry } from '../types'
 import { Terminal, Trash2, Copy, ArrowDown, X, Filter } from 'lucide-vue-next'
 
@@ -18,10 +18,77 @@ const logsContainerRef = ref<HTMLDivElement | null>(null)
 const copied = ref(false)
 const filterType = ref<string>('all')
 
+const dialogRef = ref<HTMLDialogElement | null>(null)
+const sheetRef = ref<HTMLElement | null>(null)
+// Drives the slide position: false = off-screen right, true = in view.
+const slidIn = ref(false)
+
 const filteredLogs = computed(() => {
   if (filterType.value === 'all') return props.logs
   return props.logs.filter((l) => l.type === filterType.value)
 })
+
+// Slide the sheet in after the dialog enters the top layer. Double rAF
+// guarantees the closed position is committed before the transition starts.
+watch(
+  () => props.isOpen,
+  (open) => {
+    const dialog = dialogRef.value
+    if (!dialog) return
+    if (open && !dialog.open) {
+      slidIn.value = false
+      dialog.showModal()
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          slidIn.value = true
+        })
+      )
+    } else if (!open && dialog.open) {
+      requestClose()
+    }
+  }
+)
+
+function requestClose() {
+  const dialog = dialogRef.value
+  if (!dialog?.open) return
+  if (!slidIn.value) {
+    dialog.close()
+    return
+  }
+  // Respect reduced motion: skip the slide-out and close immediately.
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    dialog.close()
+    return
+  }
+  // Slide out; the transitionend handler closes the dialog once the
+  // sheet is off-screen so the animation stays visible.
+  slidIn.value = false
+}
+
+function onSheetTransitionEnd(e: TransitionEvent) {
+  if (e.target !== sheetRef.value || e.propertyName !== 'transform') return
+  if (!slidIn.value) dialogRef.value?.close()
+}
+
+function onDialogClick(e: MouseEvent) {
+  // The dialog covers the viewport transparently; a click that lands on
+  // the dialog element itself is on the dimmed area outside the sheet.
+  if (e.target === dialogRef.value) requestClose()
+}
+
+function onDialogClose() {
+  slidIn.value = false
+  emit('update:isOpen', false)
+}
+
+function onCancel(e: Event) {
+  // Intercept Esc so the sheet slides out instead of closing instantly.
+  if (e.cancelable) {
+    e.preventDefault()
+    requestClose()
+  }
+}
 
 // Auto-scroll when new logs arrive
 watch(
@@ -43,22 +110,32 @@ function copyLogs() {
   copied.value = true
   setTimeout(() => (copied.value = false), 2000)
 }
+
+onBeforeUnmount(() => {
+  // The dialog lives in the top layer; close it before unmount so the
+  // browser can restore focus to the invoker.
+  if (dialogRef.value?.open) dialogRef.value.close()
+})
 </script>
 
 <template>
-  <div>
-    <!-- Backdrop overlay when drawer is open -->
+  <!-- Native modal dialog: top layer, inert page, Esc handling and focus
+       return are provided by the browser — no manual focus trap needed. -->
+  <dialog
+    ref="dialogRef"
+    class="console-drawer"
+    aria-label="Live Engine Output Console"
+    @click="onDialogClick"
+    @close="onDialogClose"
+    @cancel="onCancel"
+  >
+    <!-- Slide-over Right Drawer sheet -->
     <div
-      v-if="isOpen"
-      @click="emit('update:isOpen', false)"
-      class="fixed inset-0 bg-slate-950/40 backdrop-blur-xs z-40 transition-opacity"
-    ></div>
-
-    <!-- Slide-over Right Drawer -->
-    <div
-      class="fixed top-0 right-0 bottom-0 w-full sm:w-[540px] z-50 flex flex-col shadow-2xl transition-transform duration-300 ease-in-out border-l
+      ref="sheetRef"
+      @transitionend="onSheetTransitionEnd"
+      class="fixed top-0 right-0 bottom-0 w-full sm:w-[540px] flex flex-col shadow-2xl transition-transform duration-300 ease-in-out border-l
         bg-light-surface border-light-border dark:bg-dark-surface dark:border-dark-border"
-      :class="isOpen ? 'translate-x-0' : 'translate-x-full'"
+      :class="slidIn ? 'translate-x-0' : 'translate-x-full'"
     >
       <!-- Header -->
       <div class="px-5 py-3.5 flex items-center justify-between border-b border-light-border dark:border-dark-border bg-slate-50 dark:bg-slate-900/70 select-none">
@@ -83,6 +160,7 @@ function copyLogs() {
             @click="autoScroll = !autoScroll"
             class="px-2 py-1 rounded-lg text-[10px] font-medium transition flex items-center gap-1 border border-transparent"
             :class="autoScroll ? 'bg-blue-50 text-blue-600 font-bold dark:bg-blue-950 dark:text-blue-400 border-blue-200 dark:border-blue-800' : 'text-slate-400 hover:text-slate-600 dark:hover:text-slate-200'"
+            :aria-pressed="autoScroll"
             title="Toggle Auto-scroll"
           >
             <ArrowDown class="w-3 h-3" />
@@ -101,14 +179,17 @@ function copyLogs() {
           <button
             @click="emit('clear')"
             class="p-1 rounded-lg text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 transition"
+            aria-label="Clear Console"
             title="Clear Console"
           >
             <Trash2 class="w-3.5 h-3.5" />
           </button>
 
           <button
-            @click="emit('update:isOpen', false)"
+            @click="requestClose"
+            autofocus
             class="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white transition ml-1"
+            aria-label="Close Drawer"
             title="Close Drawer"
           >
             <X class="w-4 h-4" />
@@ -177,5 +258,27 @@ function copyLogs() {
         </div>
       </div>
     </div>
-  </div>
+  </dialog>
 </template>
+
+<style scoped>
+/* Reset UA dialog styles: the dialog itself is a transparent full-viewport
+   surface; the sheet inside carries the visual drawer. */
+.console-drawer {
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overflow: visible;
+}
+
+.console-drawer::backdrop {
+  background-color: rgba(2, 6, 23, 0.4);
+  backdrop-filter: blur(2px);
+}
+</style>

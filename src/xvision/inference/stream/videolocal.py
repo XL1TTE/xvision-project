@@ -11,6 +11,7 @@ from typing import Callable, Optional, Tuple
 
 import cv2
 import numpy as np
+from .frames import resize_to_fit
 
 
 class LocalVideoReader:
@@ -79,7 +80,7 @@ class LocalVideoReader:
                 continue
 
             if self.target_width and self.target_height:
-                frame = cv2.resize(frame, (self.target_width, self.target_height))
+                frame = resize_to_fit(frame, self.target_width, self.target_height)
 
             with self._lock:
                 self._latest_frame = frame
@@ -99,8 +100,13 @@ class LocalVideoReader:
             return self._latest_frame
 
     def get_latest_frame(self) -> Tuple[int, Optional[np.ndarray]]:
+        """Return a stable frame snapshot; readers replace frames, never mutate them."""
         with self._lock:
             return self._frame_id, self._latest_frame
+
+    @property
+    def fps(self) -> float:
+        return self._fps
 
     def stop(self) -> None:
         self._running = False

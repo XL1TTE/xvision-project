@@ -32,15 +32,19 @@ class LetterboxTransform:
     scale: float
     pad_x: float
     pad_y: float
+    frame_w: int
+    frame_h: int
 
     @staticmethod
     def compute(frame_w: int, frame_h: int, net_size: int) -> "LetterboxTransform":
+        if frame_w <= 0 or frame_h <= 0 or net_size <= 0:
+            raise ValueError("frame dimensions and network size must be positive")
         scale = min(net_size / frame_w, net_size / frame_h)
         resized_w = int(round(frame_w * scale))
         resized_h = int(round(frame_h * scale))
         pad_x = (net_size - resized_w) / 2.0
         pad_y = (net_size - resized_h) / 2.0
-        return LetterboxTransform(scale=scale, pad_x=pad_x, pad_y=pad_y)
+        return LetterboxTransform(scale=scale, pad_x=pad_x, pad_y=pad_y, frame_w=frame_w, frame_h=frame_h)
 
     def to_native(self, x: float, y: float) -> tuple[float, float]:
         return ((x - self.pad_x) / self.scale, (y - self.pad_y) / self.scale)
@@ -66,8 +70,14 @@ def letterbox(frame_bgr: np.ndarray, net_size: int) -> np.ndarray:
 
 def nms(boxes: np.ndarray, scores: np.ndarray, iou_threshold: float) -> list[int]:
     """Greedy NMS via OpenCV (cv2.dnn.NMSBoxes), xywh-converted, score-descending output."""
+    if not 0.0 <= iou_threshold <= 1.0:
+        raise ValueError("iou_threshold must be between 0 and 1")
     if len(boxes) == 0:
         return []
+    if boxes.ndim != 2 or boxes.shape[1] != 4 or scores.ndim != 1 or len(boxes) != len(scores):
+        raise ValueError("boxes must have shape [N, 4] and scores shape [N]")
+    if not np.isfinite(boxes).all() or not np.isfinite(scores).all():
+        raise ValueError("boxes and scores must be finite")
     xywh = np.stack(
         [boxes[:, 0], boxes[:, 1], boxes[:, 2] - boxes[:, 0], boxes[:, 3] - boxes[:, 1]],
         axis=1,
@@ -86,6 +96,10 @@ class Detector:
     """ORT-backed detector consuming a validated DetectorContract."""
 
     def __init__(self, contract: DetectorContract, score_threshold: float = 0.25, nms_iou: float = 0.45):
+        if not 0.0 <= score_threshold <= 1.0:
+            raise ValueError("score_threshold must be between 0 and 1")
+        if not 0.0 <= nms_iou <= 1.0:
+            raise ValueError("nms_iou must be between 0 and 1")
         self._contract = contract
         self._session = contract.session
         self._input_name = contract.input_name
@@ -97,6 +111,10 @@ class Detector:
         return self._contract
 
     def detect(self, frame_bgr: np.ndarray) -> list[Detection]:
+        if not isinstance(frame_bgr, np.ndarray) or frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3:
+            raise ValueError("frame must be a three-channel BGR image")
+        if frame_bgr.dtype != np.uint8 or frame_bgr.shape[0] == 0 or frame_bgr.shape[1] == 0:
+            raise ValueError("frame must be a non-empty uint8 image")
         h, w = frame_bgr.shape[:2]
         net_input = letterbox(frame_bgr, self._contract.imgsz)
         outputs = self._session.run(None, {self._input_name: net_input})
@@ -116,12 +134,18 @@ class Detector:
         person_cls = self._contract.person_class
         results: list[Detection] = []
         for x1, y1, x2, y2, score, cls in rows:
+            if not np.isfinite([x1, y1, x2, y2, score, cls]).all():
+                continue
             if float(score) < self._score_threshold:
                 continue
             if int(cls) != person_cls:
                 continue
             nx1, ny1 = t.to_native(float(x1), float(y1))
             nx2, ny2 = t.to_native(float(x2), float(y2))
+            nx1, nx2 = np.clip([nx1, nx2], 0, t.frame_w)
+            ny1, ny2 = np.clip([ny1, ny2], 0, t.frame_h)
+            if nx2 <= nx1 or ny2 <= ny1:
+                continue
             results.append(Detection(box=(nx1, ny1, nx2, ny2), score=float(score), cls=person_cls))
         return results
 
@@ -136,7 +160,7 @@ class Detector:
 
         person_cls = self._contract.person_class
         person_mask = cls_ids == person_cls
-        conf_mask = best_scores >= self._score_threshold
+        conf_mask = (best_scores >= self._score_threshold) & np.isfinite(best_scores)
         mask = person_mask & conf_mask
         if not mask.any():
             return []
@@ -150,11 +174,19 @@ class Detector:
         xyxy[:, 1] = cxcywh[:, 1] - cxcywh[:, 3] / 2.0
         xyxy[:, 2] = cxcywh[:, 0] + cxcywh[:, 2] / 2.0
         xyxy[:, 3] = cxcywh[:, 1] + cxcywh[:, 3] / 2.0
+        valid = np.isfinite(xyxy).all(axis=1) & (xyxy[:, 2] > xyxy[:, 0]) & (xyxy[:, 3] > xyxy[:, 1])
+        xyxy, scores = xyxy[valid], scores[valid]
+        if not len(xyxy):
+            return []
 
         keep = nms(xyxy, scores, self._nms_iou)
         results: list[Detection] = []
         for i in keep:
             nx1, ny1 = t.to_native(float(xyxy[i, 0]), float(xyxy[i, 1]))
             nx2, ny2 = t.to_native(float(xyxy[i, 2]), float(xyxy[i, 3]))
+            nx1, nx2 = np.clip([nx1, nx2], 0, t.frame_w)
+            ny1, ny2 = np.clip([ny1, ny2], 0, t.frame_h)
+            if nx2 <= nx1 or ny2 <= ny1:
+                continue
             results.append(Detection(box=(nx1, ny1, nx2, ny2), score=float(scores[i]), cls=person_cls))
         return results

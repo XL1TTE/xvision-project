@@ -22,6 +22,7 @@ const imageLoaded = ref(false)
 const errorLoading = ref(false)
 
 let baseImage: HTMLImageElement | null = null
+let imageRequestId = 0
 
 const currentFrame = computed<SampleFrameItem | null>(() => {
   if (!props.frames || props.frames.length === 0) return null
@@ -93,7 +94,17 @@ function redrawCanvas() {
 
 function loadFocusedImage() {
   const frame = currentFrame.value
-  if (!frame || !frame.dataPath) return
+  const requestId = ++imageRequestId
+  baseImage = null
+  if (canvasRef.value) {
+    const ctx = canvasRef.value.getContext('2d')
+    ctx?.clearRect(0, 0, canvasRef.value.width, canvasRef.value.height)
+  }
+  if (!frame || !frame.dataPath) {
+    imageLoaded.value = false
+    errorLoading.value = false
+    return
+  }
 
   imageLoaded.value = false
   errorLoading.value = false
@@ -103,18 +114,20 @@ function loadFocusedImage() {
   img.src = `/api/sample-frame?data_path=${encodeURIComponent(frame.dataPath)}&frame_idx=${frame.frameIdx}`
 
   img.onload = () => {
+    if (requestId !== imageRequestId) return
     baseImage = img
     imageLoaded.value = true
     nextTick(redrawCanvas)
   }
 
   img.onerror = () => {
+    if (requestId !== imageRequestId) return
     errorLoading.value = true
   }
 }
 
 watch(
-  () => currentFrame.value?.frameIdx,
+  () => [currentFrame.value?.dataPath, currentFrame.value?.frameIdx] as const,
   () => {
     loadFocusedImage()
   },
@@ -122,7 +135,22 @@ watch(
 )
 
 watch(
-  () => [showPredictions.value, showGroundTruth.value, currentFrame.value?.predictions],
+  () => props.frames,
+  (frames) => {
+    selectedIdx.value = frames.length === 0
+      ? 0
+      : Math.min(selectedIdx.value, frames.length - 1)
+  },
+  { deep: true }
+)
+
+watch(
+  () => [
+    showPredictions.value,
+    showGroundTruth.value,
+    currentFrame.value?.predictions,
+    currentFrame.value?.groundTruth,
+  ],
   () => {
     redrawCanvas()
   },

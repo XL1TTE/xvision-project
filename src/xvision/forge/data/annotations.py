@@ -31,6 +31,11 @@ def classify_annotation_file(file_path: Path) -> AnnotationFormat:
             )
 
 
+# MOTChallenge GT classes counted as person-like for detection (per eval protocol):
+# 1 = pedestrian, 2 = person on vehicle, 7 = static person.
+_MOT_PERSON_CLASSES = frozenset({1, 2, 7})
+
+
 def parse_coco_json(
     annotation: CocoJsonAnnotation,
     target_category_name: str = "person",
@@ -101,10 +106,21 @@ def parse_coco_json(
 
 
 def parse_mot_txt(annotation: MotTxtAnnotation) -> dict[int, FrameAnnotation]:
-    """Parses MOTChallenge ground truth file.
+    """Parses a MOTChallenge ground truth file.
 
     Format per line:
     <frame>, <id>, <bb_left>, <bb_top>, <bb_width>, <bb_height>, <conf>, <class>, <visibility>
+
+    GT semantics (MOTChallenge eval protocol):
+    - class ∈ {1 pedestrian, 2 person on vehicle, 7 static person} — distractors,
+      reflections and other classes are excluded;
+    - conf == -1 marks boxes considered for evaluation; conf == 0 rows are
+      ignored regions;
+    - visibility > 0 — zero-visibility boxes lie outside the frame.
+
+    Detections files (det.txt: 7 columns, real-valued conf, no class/visibility)
+    are not ground truth and are rejected explicitly instead of being silently
+    mislabeled as GT.
     """
     grouped_objects: Dict[int, List[ObjectAnnotation]] = defaultdict(list)
     all_frames: set[int] = set()
@@ -118,11 +134,36 @@ def parse_mot_txt(annotation: MotTxtAnnotation) -> dict[int, FrameAnnotation]:
             # Strip whitespace
             parts = [p.strip() for p in line]
 
+            # Detections file, not ground truth (det.txt: conf is a real score)
+            if len(parts) <= 8:
+                conf_probe = float(parts[6])
+                if conf_probe != -1:
+                    raise ValueError(
+                        f"'{annotation.file_path.name}' looks like a MOT detections file "
+                        f"(det.txt), not ground truth: column 7 holds confidence scores. "
+                        f"Provide a ground truth file (gt.txt) with conf = -1/0, class and "
+                        f"visibility columns."
+                    )
+
             # 1-based frame number in MOT format
             frame_num = int(float(parts[0]))
             # Convert to 0-based frame index
             frame_idx = max(0, frame_num - 1)
             all_frames.add(frame_idx)
+
+            # GT columns: conf (7), class (8), visibility (9)
+            if len(parts) >= 9:
+                conf = float(parts[6])
+                obj_class = int(float(parts[7]))
+                visibility = float(parts[8])
+                # conf semantics: -1 = considered (official MOTChallenge), 0 = ignored;
+                # some repackaged MOT17 sets emit 1 for considered rows.
+                if conf not in (-1.0, 1.0):
+                    continue
+                if obj_class not in _MOT_PERSON_CLASSES:
+                    continue
+                if visibility <= 0:
+                    continue
 
             track_id = int(float(parts[1]))
             x = float(parts[2])

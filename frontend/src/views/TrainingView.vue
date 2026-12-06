@@ -95,7 +95,7 @@ function selectRecentUpload(entry: UploadEntry) {
 watch(
   () => form.value.resume,
   (resume) => {
-    if (resume && form.value.lr > 0.003) form.value.lr = 0.002
+    if (resume && form.value.lr > 0.001) form.value.lr = 0.001
   },
 )
 
@@ -563,7 +563,7 @@ const progressPercent = computed(() => {
           class="rounded text-blue-600 focus:ring-0"
         />
         <label for="train-resume" class="text-xs text-slate-600 dark:text-slate-400 cursor-pointer">
-          Continue from the session's latest saved checkpoint (.pt) — lower LR is auto-applied to avoid the fresh-optimizer loss bump
+          Fine-tune from the latest checkpoint (.pt) with a fresh optimizer; LR is capped at 0.001 and warmup is shortened
         </label>
       </div>
 
@@ -705,6 +705,7 @@ const progressPercent = computed(() => {
           </div>
           <div class="text-[11px] text-slate-400 mt-1">
             Batch {{ currentStep?.batch ?? 0 }} / {{ currentStep?.total_batches ?? 0 }}
+            <span v-if="currentStep" class="ml-1">· LR {{ currentStep.lr.toExponential(2) }}</span>
           </div>
         </div>
       </div>

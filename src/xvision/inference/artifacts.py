@@ -22,7 +22,6 @@ from typing import Literal
 
 import numpy as np
 import onnx
-import onnxruntime as ort
 
 Role = Literal["detect", "embed"]
 OutputKind = Literal["nms_dets", "yolo_raw", "embeddings"]
@@ -31,6 +30,7 @@ OutputKind = Literal["nms_dets", "yolo_raw", "embeddings"]
 _NMS_ROW_WIDTH = 6
 _MIN_RAW_ANCHORS = 1000
 _MIN_EMBEDDING_DIM = 64
+_MAX_ARTIFACT_BYTES = 2 * 1024 * 1024 * 1024
 
 
 class ArtifactRejected(Exception):
@@ -60,10 +60,27 @@ class EmbedderContract:
 
 
 def sha256_of(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    digest = hashlib.sha256()
+    with path.open("rb") as artifact:
+        for chunk in iter(lambda: artifact.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _check_artifact_size(path: Path) -> None:
+    try:
+        size = path.stat().st_size
+    except OSError as err:
+        raise ArtifactRejected(f"artifact: cannot stat '{path.name}': {err}") from err
+    if size <= 0 or size > _MAX_ARTIFACT_BYTES:
+        raise ArtifactRejected(
+            f"artifact: file size must be between 1 byte and {_MAX_ARTIFACT_BYTES} bytes"
+        )
 
 
 def _create_session(path: Path) -> ort.InferenceSession:
+    import onnxruntime as ort
+
     preferred = ["CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"]
     available = ort.get_available_providers()
     chosen = [p for p in preferred if p in available]
@@ -119,6 +136,7 @@ def _run_dummy(session: ort.InferenceSession, feed: dict[str, np.ndarray]) -> li
 def validate_detector(path: Path) -> DetectorContract:
     """Validates an ONNX file against the detector role criteria."""
     try:
+        _check_artifact_size(path)
         model = onnx.load(str(path))
         onnx.checker.check_model(model)
     except Exception as err:
@@ -129,6 +147,8 @@ def validate_detector(path: Path) -> DetectorContract:
 
     inp = model.graph.input[0]
     input_name = inp.name
+    if inp.type.tensor_type.elem_type != onnx.TensorProto.FLOAT:
+        raise ArtifactRejected("detector: input tensor must use float32")
     inp_dims = _static_dims([d.dim_value for d in inp.type.tensor_type.shape.dim])
     if inp_dims is None or len(inp_dims) != 4 or inp_dims[1] != 3:
         raise ArtifactRejected(
@@ -138,11 +158,18 @@ def validate_detector(path: Path) -> DetectorContract:
         raise ArtifactRejected(
             f"detector: input must be batch-1 with square spatial dims; got {inp_dims}"
         )
+    if any(dim <= 0 for dim in inp_dims):
+        raise ArtifactRejected(f"detector: input dimensions must be positive; got {inp_dims}")
     imgsz = inp_dims[2]
 
     out_infos = model.graph.output
     if len(out_infos) != 1:
         raise ArtifactRejected(f"detector: expected exactly one graph output, got {len(out_infos)}")
+    if out_infos[0].type.tensor_type.elem_type not in (
+        onnx.TensorProto.FLOAT,
+        onnx.TensorProto.FLOAT16,
+    ):
+        raise ArtifactRejected("detector: output tensor must use float32 or float16")
     out_dims = _static_dims([d.dim_value for d in out_infos[0].type.tensor_type.shape.dim])
     if out_dims is None or len(out_dims) != 3:
         raise ArtifactRejected(f"detector: output must be static rank-3; got {out_dims}")
@@ -188,6 +215,7 @@ def validate_detector(path: Path) -> DetectorContract:
 def validate_embedder(path: Path) -> EmbedderContract:
     """Validates an ONNX file against the embedder role criteria."""
     try:
+        _check_artifact_size(path)
         model = onnx.load(str(path))
         onnx.checker.check_model(model)
     except Exception as err:
@@ -198,6 +226,8 @@ def validate_embedder(path: Path) -> EmbedderContract:
 
     inp = model.graph.input[0]
     input_name = inp.name
+    if inp.type.tensor_type.elem_type != onnx.TensorProto.FLOAT:
+        raise ArtifactRejected("embedder: input tensor must use float32")
     shape = inp.type.tensor_type.shape.dim
     dims_raw = [(d.dim_value, d.dim_param) for d in shape]
     if len(dims_raw) != 4:
@@ -216,6 +246,11 @@ def validate_embedder(path: Path) -> EmbedderContract:
     out_info = model.graph.output
     if len(out_info) != 1:
         raise ArtifactRejected(f"embedder: expected exactly one graph output, got {len(out_info)}")
+    if out_info[0].type.tensor_type.elem_type not in (
+        onnx.TensorProto.FLOAT,
+        onnx.TensorProto.FLOAT16,
+    ):
+        raise ArtifactRejected("embedder: output tensor must use float32 or float16")
     out_rank = len(out_info[0].type.tensor_type.shape.dim)
     if out_rank != 2:
         raise ArtifactRejected(f"embedder: output must be rank-2 [batch, dim]; got rank {out_rank}")

@@ -130,7 +130,13 @@ function handleStarting(taskLabel: string) {
   currentEpoch.value = null
   currentStage.value = null
   isStopping.value = false
-  if (taskLabel === 'train') testResults.value = null
+  if (taskLabel === 'test') {
+    testResults.value = null
+    testBatch.value = null
+    sampleDetectionsList.value = []
+  } else if (taskLabel === 'train') {
+    testResults.value = null
+  }
   addLog('info', `Launch accepted — waiting for engine events for [${taskLabel}]...`)
 }
 
@@ -184,7 +190,7 @@ function connectForgeWebSocket() {
 
         case 'epoch_start':
           currentEpoch.value = data
-          addLog('train', `Epoch ${data.epoch}/${data.total_epochs} (lr: ${data.lr.toFixed(6)})`)
+          addLog('train', `Epoch ${data.epoch}/${data.total_epochs} (LR at epoch start: ${data.lr.toExponential(2)}; live batch LR updates below)`)
           break
 
         case 'step_end':
@@ -224,6 +230,7 @@ function connectForgeWebSocket() {
           isStopping.value = false
           testResults.value = null
           testError.value = null
+          testBatch.value = null
           sampleDetectionsList.value = []
           addLog('test', `Evaluating ${data.total_samples} samples on ${data.device}...`)
           break

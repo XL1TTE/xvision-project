@@ -105,9 +105,9 @@ def run_evaluation_pipeline(
             events.emit(SampleDetectionsEvent(
                 session_id=config.session_id,
                 frame_idx=ds.frame_idx,
-                # the inspector re-opens the ORIGINAL media source (video/zip/dir),
-                # not the converted YOLO image — frame_idx is the original index
-                data_path=str(config.data_path),
+                # Use the exact prepared image evaluated by YOLO, so image pixels
+                # and prediction/ground-truth coordinates cannot drift by index.
+                data_path=str(ds.image_path),
                 predictions=[{"box": b, "score": s} for b, s in zip(ds.pred_boxes, ds.pred_scores)],
                 ground_truth=[{"box": b} for b in ds.gt_boxes],
             ))

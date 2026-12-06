@@ -75,9 +75,9 @@ def test_mot_parse(tmp_path: Path):
 
     p = tmp_path / "mot.txt"
     p.write_text(
-        "1, 1, 2, 2, 10, 12, 1, 1, 1\n"
-        "2, 1, 4, 4, 10, 12, 1, 1, 1\n"
-        "3, 1, -1, 4, 0, 0, 1, 1, 1\n"  # degenerate, skipped
+        "1, 1, 2, 2, 10, 12, -1, 1, 1\n"
+        "2, 1, 4, 4, 10, 12, -1, 1, 1\n"
+        "3, 1, -1, 4, 0, 0, -1, 1, 1\n"  # degenerate, skipped
     )
     anns = parse_annotations(classify_annotation_file(p))
     assert set(anns.keys()) == {0, 1, 2}

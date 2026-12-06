@@ -89,12 +89,16 @@ def run_training_pipeline(
                (time.perf_counter() - t2) * 1000, weights=str(weights))
 
     # 4. Training stage (YoloTrainer emits train/epoch/step/checkpoint/cancel/end events)
+    learning_rate = min(config.learning_rate, 0.001) if config.resume else config.learning_rate
     trainer = YoloTrainer(
         session=session,
         config=TrainingConfig(
             epochs=config.epochs,
             batch_size=config.batch_size,
-            learning_rate=config.learning_rate,
+            learning_rate=learning_rate,
+            # A checkpoint continuation starts a fresh optimizer; use a short
+            # warmup so a short fine-tuning run does not spend most epochs ramping.
+            warmup_epochs=1.0 if config.resume else 3.0,
             workers=config.workers,
         ),
         events=events or _noop_events(),

@@ -21,6 +21,8 @@ class Embedder:
     """ORT-backed embedding extractor consuming a validated EmbedderContract."""
 
     def __init__(self, contract: EmbedderContract, batch_size: int = 32):
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
         self._contract = contract
         self._session = contract.session
         self._input_name = contract.input_name
@@ -35,16 +37,24 @@ class Embedder:
 
         Returns [M, dim]; empty array when no valid crops.
         """
-        crops = [self._crop(frame_bgr, box) for box in boxes_xyxy]
-        crops = [c for c in crops if c is not None]
-        if not crops:
+        if not boxes_xyxy:
             return np.zeros((0, self._contract.embedding_dim), dtype=np.float32)
 
-        batches = [
-            crops[i : i + self._batch_size] for i in range(0, len(crops), self._batch_size)
-        ]
-        embeddings = [self._embed_batch(b) for b in batches]
-        return np.concatenate(embeddings, axis=0)
+        # Preserve one output row per input box; tracker ReID encoders require
+        # positional alignment with detections, including invalid/empty crops.
+        result = np.zeros((len(boxes_xyxy), self._contract.embedding_dim), dtype=np.float32)
+        valid: list[tuple[int, np.ndarray]] = []
+        for index, box in enumerate(boxes_xyxy):
+            crop = self._crop(frame_bgr, box)
+            if crop is not None:
+                valid.append((index, crop))
+
+        for start in range(0, len(valid), self._batch_size):
+            batch = valid[start : start + self._batch_size]
+            embeddings = self._embed_batch([crop for _, crop in batch])
+            for row, (index, _) in enumerate(batch):
+                result[index] = embeddings[row]
+        return result
 
     def _crop(self, frame_bgr: np.ndarray, box: tuple[float, float, float, float]) -> np.ndarray | None:
         h, w = frame_bgr.shape[:2]

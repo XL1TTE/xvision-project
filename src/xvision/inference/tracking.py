@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-import supervision as sv
+import supervision as sv  # noqa: E402
 from trackers.core.botsort import BoTSORTTracker
 from trackers.reid import ReIDConfig
 

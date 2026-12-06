@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, onMounted, onBeforeUnmount } from 'vue'
 
 defineProps<{
   frameUrl: string | null
@@ -16,16 +16,23 @@ defineProps<{
 const isFullscreen = ref(false)
 const containerRef = ref<HTMLElement | null>(null)
 
+// Keep the local flag in sync with the real fullscreen state, which can
+// also change via the Esc key or browser UI — not just this component.
+function onFullscreenChange() {
+  isFullscreen.value = document.fullscreenElement === containerRef.value
+}
+
+onMounted(() => document.addEventListener('fullscreenchange', onFullscreenChange))
+onBeforeUnmount(() => document.removeEventListener('fullscreenchange', onFullscreenChange))
+
 function toggleFullscreen() {
   if (!containerRef.value) return
-  if (!document.fullscreenElement) {
+  if (document.fullscreenElement) {
+    document.exitFullscreen()
+  } else {
     containerRef.value.requestFullscreen().catch((err) => {
       console.error('Fullscreen request failed:', err)
     })
-    isFullscreen.value = true
-  } else {
-    document.exitFullscreen()
-    isFullscreen.value = false
   }
 }
 

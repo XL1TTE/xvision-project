@@ -17,6 +17,7 @@ from typing import Any, Callable
 import cv2
 import numpy as np
 from fastapi import APIRouter, HTTPException, Response, UploadFile, WebSocket, WebSocketDisconnect
+from PIL import Image
 
 from xvision.core.cancellation import CancellationTokenSource
 from xvision.core.codec import (
@@ -430,16 +431,20 @@ def stop_task() -> dict[str, Any]:
 
 @router.get("/api/sample-frame")
 def sample_frame(data_path: str, frame_idx: int) -> Response:
-    """Returns one dataset frame as JPEG (quality 85)."""
+    """Returns a sampled evaluation image or one frame from a media source."""
     try:
-        source = detect_source(data_path)
-        media = classify_media(source)
-        provider = resolve_frame_provider(media)
-        frame = provider.get_frame(frame_idx)
-    except (FileNotFoundError, ValueError, IndexError) as err:
+        path = Path(data_path)
+        if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".webp"}:
+            with Image.open(path) as image:
+                rgb = np.asarray(image.convert("RGB"))
+        else:
+            source = detect_source(data_path)
+            media = classify_media(source)
+            provider = resolve_frame_provider(media)
+            rgb = np.asarray(provider.get_frame(frame_idx))
+    except (FileNotFoundError, OSError, ValueError, IndexError) as err:
         raise HTTPException(status_code=404, detail=str(err)) from err
 
-    rgb = np.asarray(frame)
     ok, encoded = cv2.imencode(
         ".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 85]
     )
@@ -628,7 +633,13 @@ async def start_live(body: dict[str, Any]) -> dict[str, Any]:
         except ArtifactRejected as err:
             raise HTTPException(status_code=422, detail=str(err)) from err
 
-    detector = Detector(detector_contract, score_threshold=float(body.get("score_threshold", 0.25)))
+    try:
+        detector = Detector(
+            detector_contract,
+            score_threshold=float(body.get("score_threshold", 0.25)),
+        )
+    except (TypeError, ValueError) as err:
+        raise HTTPException(status_code=422, detail=f"Invalid detector configuration: {err}") from err
     try:
         await live.start_stream(source, detector, embedder)
     except Exception as e:

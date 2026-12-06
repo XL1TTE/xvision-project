@@ -90,16 +90,22 @@ const colorFor = (id: number): string => {
     </div>
 
     <!-- Tracked Objects -->
-    <div class="p-4 border-b border-neutral-800">
+    <div class="min-h-0 p-4 border-b border-neutral-800">
       <h2 class="text-xs font-bold text-neutral-400 uppercase tracking-widest mb-3 flex items-center gap-2">
         <span class="w-2 h-2 rounded-full bg-purple-400"></span>
-        Tracked Objects
+        Tracked Objects ({{ tracks.length }})
       </h2>
 
       <div v-if="tracks.length === 0" class="font-mono text-[11px] text-neutral-500 py-2">
         NO_ACTIVE_TARGETS
       </div>
-      <div v-else class="space-y-1.5 font-mono text-[11px]">
+      <div
+        v-else
+        role="region"
+        aria-label="Tracked objects"
+        tabindex="0"
+        class="max-h-64 overflow-y-auto overflow-x-hidden overscroll-contain pr-1 space-y-1.5 font-mono text-[11px]"
+      >
         <div
           v-for="track in tracks"
           :key="track.id"

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import logging
 import threading
 import time
 from pathlib import Path
@@ -22,6 +23,7 @@ from .tracking import Tracker, TrackedBox
 JPEG_QUALITY = 60
 TARGET_WIDTH = 960
 TARGET_HEIGHT = 540
+logger = logging.getLogger(__name__)
 
 _PALETTE = [
     (244, 67, 54),   # red
@@ -156,9 +158,9 @@ class LiveService:
         subscribers = list(self._subscribers)
 
         async def send(ws) -> None:
-            await ws.send_bytes(jpeg_bytes)
+            await asyncio.wait_for(ws.send_bytes(jpeg_bytes), timeout=2.0)
             if metadata is not None:
-                await ws.send_json(metadata)
+                await asyncio.wait_for(ws.send_json(metadata), timeout=2.0)
 
         results = await asyncio.gather(*[send(ws) for ws in subscribers], return_exceptions=True)
         for ws, res in zip(subscribers, results):
@@ -173,7 +175,7 @@ class LiveService:
         detector: Detector,
         embedder: Optional[Embedder],
     ) -> None:
-        if self._is_running:
+        if self._is_running or self._reader is not None or self._inference_thread is not None:
             await self.stop_stream()
 
         self._active_source = source
@@ -181,7 +183,7 @@ class LiveService:
         self.last_error = None
         self.current_stage = "STARTING"
         self.status_message = "Initiating stream..."
-        self._tracker = Tracker(embedder=embedder)
+        self._tracker = None
         self.detector = detector
         self.embedder = embedder
         with self._tracks_lock:
@@ -222,6 +224,7 @@ class LiveService:
 
             self._reader = await loop.run_in_executor(None, build_reader)
             await loop.run_in_executor(None, self._reader.start)
+            self._tracker = Tracker(embedder=embedder, frame_rate=getattr(self._reader, "fps", 30.0))
 
             self._inference_thread = threading.Thread(
                 target=self._inference_worker, daemon=True, name="XVISION-InferenceWorker"
@@ -231,6 +234,12 @@ class LiveService:
             self._task = asyncio.create_task(self._pipeline_loop())
         except Exception as e:
             self._is_running = False
+            if self._reader is not None:
+                reader, self._reader = self._reader, None
+                try:
+                    await loop.run_in_executor(None, reader.stop)
+                except Exception:
+                    logger.exception("Failed to stop video reader after startup failure")
             self.current_stage = "ERROR"
             self.status_message = str(e)
             self.last_error = str(e)
@@ -247,13 +256,18 @@ class LiveService:
                 pass
             self._task = None
 
-        if self._inference_thread is not None and self._inference_thread.is_alive():
-            self._inference_thread.join(timeout=1.0)
-            self._inference_thread = None
-
         if self._reader is not None:
-            await asyncio.get_running_loop().run_in_executor(None, self._reader.stop)
-            self._reader = None
+            reader, self._reader = self._reader, None
+            await asyncio.get_running_loop().run_in_executor(None, reader.stop)
+
+        if self._inference_thread is not None:
+            thread = self._inference_thread
+            await asyncio.get_running_loop().run_in_executor(None, thread.join, 2.0)
+            if thread.is_alive():
+                logger.error("Inference worker did not stop within timeout")
+                self.last_error = "Inference worker did not stop within timeout"
+            else:
+                self._inference_thread = None
 
         self._active_source = None
         self.current_fps = 0.0
@@ -269,19 +283,29 @@ class LiveService:
         self.current_stage = stage
         self.status_message = message
         if self._loop is not None and self._loop.is_running():
-            asyncio.run_coroutine_threadsafe(
-                self._broadcast_status({"type": "status", "stage": stage, "message": message}),
-                self._loop,
+            self._loop.call_soon_threadsafe(
+                lambda: asyncio.create_task(
+                    self._broadcast_status({"type": "status", "stage": stage, "message": message})
+                )
             )
 
     def _on_reader_frame(self, frame_id: int) -> None:
         if self._frame_event is not None and self._loop is not None and self._loop.is_running():
             self._loop.call_soon_threadsafe(self._frame_event.set)
 
+    async def _stop_reader_after_worker_failure(self) -> None:
+        reader = self._reader
+        self._reader = None
+        if reader is not None:
+            try:
+                await asyncio.get_running_loop().run_in_executor(None, reader.stop)
+            except Exception:
+                logger.exception("Failed to stop reader after inference worker failure")
+
     def _inference_worker(self) -> None:
         """Background thread running detection + tracking (stale frames skipped by id)."""
         last_inferred_frame_id = -1
-        inf_timer = time.time()
+        inf_timer = time.monotonic()
         inf_count = 0
 
         while self._is_running and self._reader is not None:
@@ -294,24 +318,38 @@ class LiveService:
                 last_inferred_frame_id = frame_id
 
                 detections: list[Detection] = self.detector.detect(frame)
-                active_tracks = self._tracker.update(frame, detections, timestamp=frame_id / 30.0)
+                fps = max(float(getattr(self._reader, "fps", 30.0)), 1.0)
+                active_tracks = self._tracker.update(frame, detections, timestamp=frame_id / fps)
 
                 with self._tracks_lock:
                     self._latest_tracks = active_tracks
                 self.active_tracks_count = len(active_tracks)
 
                 inf_count += 1
-                now = time.time()
+                now = time.monotonic()
                 if now - inf_timer >= 1.0:
                     self.inference_fps = inf_count / (now - inf_timer)
                     inf_count = 0
                     inf_timer = now
-            except Exception:
-                time.sleep(0.01)
+            except Exception as exc:
+                logger.exception("Inference worker failed")
+                self.last_error = f"Inference failed: {exc}"
+                self.current_stage = "ERROR"
+                self.status_message = self.last_error
+                self._is_running = False
+                if self._loop is not None and self._loop.is_running():
+                    payload = {"type": "status", "stage": "ERROR", "message": self.last_error}
+                    self._loop.call_soon_threadsafe(
+                        lambda: (
+                            asyncio.create_task(self._broadcast_status(payload)),
+                            asyncio.create_task(self._stop_reader_after_worker_failure()),
+                        )
+                    )
+                break
 
     async def _pipeline_loop(self) -> None:
         """Broadcast loop operating at display frame rate (up to 30 FPS)."""
-        fps_timer = time.time()
+        fps_timer = time.monotonic()
         fps_frame_count = 0
         last_broadcast_frame_id = -1
         last_telemetry_time = 0.0
@@ -342,12 +380,13 @@ class LiveService:
             try:
                 jpeg_data = await loop.run_in_executor(self._render_executor, render_step)
             except Exception:
+                logger.exception("Failed to render or encode inference frame")
                 await asyncio.sleep(0.01)
                 continue
 
             self.total_processed_frames += 1
             fps_frame_count += 1
-            now = time.time()
+            now = time.monotonic()
             if now - fps_timer >= 1.0:
                 self.current_fps = fps_frame_count / (now - fps_timer)
                 fps_frame_count = 0

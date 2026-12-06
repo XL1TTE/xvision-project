@@ -28,6 +28,24 @@ DEFAULT_DETECTOR_NAME = "human_detector.onnx"
 DEFAULT_REID_NAME = "person_reid.onnx"
 
 
+def _patch_onnxruntime_variants() -> None:
+    """Teaches Ultralytics' requirement check about onnxruntime-directml.
+
+    The exporter resolves requirements by distribution name (ultralytics
+    PR #24611). The installed build's ONNXRUNTIME_BUILDS candidate tuple lists
+    qnn/vitisai/windowsml but not the DirectML distribution, so exporting with
+    onnxruntime-directml installed triggers AutoUpdate of stock onnxruntime —
+    overwriting the DirectML build and silently demoting live inference to
+    CPUExecutionProvider. Adding DirectML as a candidate (first, so it is the
+    fallback install target) keeps the specialized build intact.
+    """
+    import ultralytics.engine.exporter as _exporter
+
+    builds = _exporter.ONNXRUNTIME_BUILDS
+    if "onnxruntime-directml" not in builds:
+        _exporter.ONNXRUNTIME_BUILDS = ("onnxruntime-directml", *builds)
+
+
 def verify_onnx_model(onnx_path: Path) -> bool:
     """Validates the structure and graph integrity of an exported ONNX file."""
     try:
@@ -54,6 +72,7 @@ def export_yolo_detector(
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
+    _patch_onnxruntime_variants()
     model = YOLO(str(weights_path))
     exported = _export_model(
         model,

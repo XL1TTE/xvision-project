@@ -39,6 +39,7 @@ class TrainingConfig:
     epochs: int
     batch_size: int | None = None  # None -> ultralytics default
     learning_rate: float = 0.01
+    warmup_epochs: float = 3.0
     checkpoint_interval: int = 0  # ultralytics save_period; 0 disables epochN.pt saves
     workers: int = 8
     amp: bool = True
@@ -212,9 +213,12 @@ class YoloTrainer:
 
     @staticmethod
     def _current_lr(trainer) -> float:
-        lr = getattr(trainer, "lr", None)
-        if isinstance(lr, dict) and lr:
-            return float(next(iter(lr.values())))
+        # `trainer.lr` is not a stable Ultralytics API and can be unset during
+        # callbacks. The optimizer parameter groups hold the active LR.
+        optimizer = getattr(trainer, "optimizer", None)
+        param_groups = getattr(optimizer, "param_groups", None)
+        if param_groups:
+            return float(param_groups[0]["lr"])
         return 0.0
 
     def _emit_step_end(self, trainer) -> None:
@@ -285,6 +289,7 @@ class YoloTrainer:
             "epochs": self._config.epochs,
             "imgsz": 640,
             "lr0": self._config.learning_rate,
+            "warmup_epochs": self._config.warmup_epochs,
             "workers": self._config.workers,
             "amp": self._config.amp,
             "device": self._device,
